@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#111827">
+<title>异动计算器</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<style>
+body{margin:0;background:#0f172a;color:#e5e7eb;font-family:system-ui,-apple-system,sans-serif}
+form{display:flex;gap:8px;padding:12px;position:sticky;top:0;background:#111827;border-bottom:1px solid #1e293b}
+input,button{font-size:16px;padding:10px;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#e5e7eb}
+input{flex:1;min-width:0}
+button{background:#2563eb;border:none;color:#fff;padding:10px 16px;white-space:nowrap}
+pre{margin:0;padding:12px;font:13px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;white-space:pre-wrap;word-break:break-all}
+#status{padding:12px;color:#93c5fd;font-size:14px}
+#status.err{color:#fca5a5}
+details{margin:10px 12px;padding:10px;border:1px solid #1e293b;border-radius:8px;font-size:14px}
+summary{cursor:pointer;color:#94a3b8}
+details label{display:block;margin:8px 0;color:#94a3b8}
+details input{width:100%;box-sizing:border-box;margin-top:4px}
+#save{margin-top:4px}
+</style>
+</head>
+<body>
+<form id="f" autocomplete="off">
+<input id="code" list="hist" placeholder="股票代码,如 603065" inputmode="numeric">
+<datalist id="hist"></datalist>
+<button id="go" type="submit">计算</button>
+</form>
+<div id="status"></div>
+<pre id="out" style="display:none"></pre>
+<details id="settings">
+<summary>⚙️ 设置(首次使用先填口令)</summary>
+<label>访问口令<input id="key" type="password" placeholder="首次输入后存在本机,不用重输"></label>
+<label>接口地址<input id="api" placeholder="云函数 HTTP 触发器地址"></label>
+<button id="save" type="button">保存</button>
+</details>
+<script>
+(function () {
+  var DEFAULT_API = 'https://yidong-gsqsbvqdqc.cn-hangzhou.fcapp.run';
+  var $ = function (id) { return document.getElementById(id); };
+  var store = {
+    get: function (k, d) { try { return localStorage.getItem(k) || d; } catch (e) { return d; } },
+    set: function (k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+  };
+
+  // 接口地址: ?api= 参数可覆盖并存下(为将来换云/换 region 留口,页面永不用改)
+  var q = new URLSearchParams(location.search);
+  if (q.get('api')) store.set('yd_api', q.get('api'));
+  var api = store.get('yd_api', DEFAULT_API);
+  $('api').value = api;
+
+  // 口令: 存 localStorage,不进任何仓库/URL 收藏
+  var key = store.get('yd_key', '');
+  $('key').value = key;
+  if (!key) { $('settings').open = true; $('key').focus(); }
+
+  $('save').addEventListener('click', function () {
+    key = $('key').value.trim();
+    api = $('api').value.trim().replace(/\/+$/, '') || DEFAULT_API;
+    store.set('yd_key', key);
+    store.set('yd_api', api);
+    setStatus('已保存。', false);
+  });
+
+  // 历史记录下拉
+  var hist = [];
+  try { hist = JSON.parse(store.get('yd_hist', '[]')); } catch (e) {}
+  function renderHist() {
+    $('hist').innerHTML = hist.map(function (c) { return '<option value="' + c + '">'; }).join('');
+  }
+  renderHist();
+
+  var timer = null;
+  function setStatus(t, isErr) {
+    var s = $('status');
+    s.textContent = t;
+    s.className = isErr ? 'err' : '';
+    s.style.display = t ? 'block' : 'none';
+  }
+  function startLoading() {
+    var t0 = Date.now();
+    $('go').textContent = '计算中…';
+    setStatus('计算中… 0s(冷启动首次可能要 20~30 秒)', false);
+    timer = setInterval(function () {
+      setStatus('计算中… ' + Math.round((Date.now() - t0) / 1000) + 's(冷启动首次可能要 20~30 秒)', false);
+    }, 1000);
+  }
+  function stopLoading() {
+    clearInterval(timer); timer = null;
+    $('go').textContent = '计算';
+  }
+  function showReport(text) {
+    var o = $('out');
+    o.textContent = text;
+    o.style.display = 'block';
+  }
+
+  // file:// 本地文件走 JSONP(file:// 页面跨域 fetch 不稳定);http(s) 走 fetch + CORS
+  function jsonp(url) {
+    return new Promise(function (resolve, reject) {
+      var cb = '__ydcb' + Date.now();
+      var s = document.createElement('script');
+      var to = setTimeout(function () { cleanup(); reject(new Error('timeout')); }, 60000);
+      function cleanup() {
+        clearTimeout(to);
+        try { delete window[cb]; } catch (e) { window[cb] = undefined; }
+        if (s.parentNode) s.parentNode.removeChild(s);
+      }
+      window[cb] = function (data) { cleanup(); resolve(data); };
+      s.onerror = function () { cleanup(); reject(new Error('network')); };
+      s.src = url + (url.indexOf('?') < 0 ? '?' : '&') + 'cb=' + cb;
+      document.body.appendChild(s);
+    });
+  }
+
+  $('f').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var code = $('code').value.trim();
+    if (!code) return;
+    if (!key) { $('settings').open = true; setStatus('请先在下面"设置"里填访问口令。', true); return; }
+    if (hist.indexOf(code) < 0) {
+      hist.unshift(code); hist = hist.slice(0, 20);
+      store.set('yd_hist', JSON.stringify(hist)); renderHist();
+    }
+    $('out').style.display = 'none';
+    startLoading();
+    var base = api + '/?key=' + encodeURIComponent(key) + '&code=' + encodeURIComponent(code);
+    if (location.protocol === 'file:') {
+      jsonp(base).then(function (p) {
+        stopLoading();
+        if (p && p.ok) { setStatus('', false); showReport(p.report); }
+        else { setStatus((p && p.error) || '查询失败', true); }
+      }, function (e) {
+        stopLoading();
+        setStatus(e.message === 'timeout' ? '超时(60 秒),请重试' : '网络不通,检查接口地址或稍候重试', true);
+      });
+    } else {
+      fetch(base + '&raw=1').then(function (res) {
+        return res.text().then(function (t) { return { status: res.status, text: t }; });
+      }).then(function (r) {
+        stopLoading();
+        if (r.status === 200) { setStatus('', false); showReport(r.text); }
+        else if (r.status === 403) { $('settings').open = true; setStatus('口令错误,请在"设置"里改正。', true); }
+        else { setStatus(r.text || ('服务器错误 ' + r.status), true); }
+      }).catch(function () {
+        stopLoading();
+        setStatus('网络不通或服务器异常,稍候点"计算"重试。', true);
+      });
+    }
+  });
+})();
+</script>
+</body>
+</html>
